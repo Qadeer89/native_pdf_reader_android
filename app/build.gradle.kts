@@ -41,8 +41,8 @@ android {
         applicationId = "com.tetratrack.pdfreader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.1.2-slice"
+        versionCode = 4
+        versionName = "0.1.3-slice"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
