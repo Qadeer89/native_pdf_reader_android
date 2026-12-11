@@ -45,6 +45,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 private const val TARGET_RENDER_WIDTH_PX = 1080
+// Dynamic render-resolution bounds for the single-page viewer (Step 1 of the landscape
+// rendering-quality fix): the fixed 1080px width above was upscaled by Compose on any
+// viewport wider than that (e.g. most landscape layouts), softening text. Bucketing to a
+// coarse step keeps minor layout jitter (e.g. mid-rotation) from re-rendering repeatedly,
+// and the upper bound keeps a rotated tablet from requesting a multi-megabyte bitmap.
+private const val MIN_RENDER_WIDTH_PX = 480
+private const val MAX_RENDER_WIDTH_PX = 2200
+private const val RENDER_WIDTH_BUCKET_PX = 150
 private const val THUMBNAIL_WIDTH_PX = 160
 private const val DEFAULT_NOTE_TEXT = "Note"
 private const val DEFAULT_SIGNATURE_WIDTH_FRACTION = 0.35f
@@ -1007,6 +1015,42 @@ class ReaderViewModel(
      * thumbnail strip and continuous-scroll layout, which each need page images outside
      * the single "current page" slot that [ReaderUiState.Loaded] carries.
      */
+    /**
+     * Viewport-aware render width for the single-page viewer's *current* page — starts at
+     * the old fixed default so the first render (before the UI has measured anything) still
+     * works, then tracks the real viewport via [updateViewportWidthPx].
+     */
+    private var renderWidthPx: Int = TARGET_RENDER_WIDTH_PX
+
+    /**
+     * Called by the reader UI whenever the single-page viewer's available width changes
+     * (initial layout, or an orientation change) so the page is rendered close to its real
+     * on-screen size — avoids the blur from upscaling a fixed low-res bitmap on a wide
+     * landscape viewport, without hardcoding either the old or the new resolution.
+     *
+     * Bucketed to [RENDER_WIDTH_BUCKET_PX] so insignificant layout jitter doesn't trigger a
+     * re-render, and clamped to [MIN_RENDER_WIDTH_PX]/[MAX_RENDER_WIDTH_PX] so a very large
+     * viewport can't request an excessive bitmap. The *old* bitmap stays on screen until the
+     * new one is ready (no blank/flicker during rotation); if the re-render fails, the old
+     * one is simply left in place rather than surfacing an error.
+     */
+    fun updateViewportWidthPx(widthPx: Int) {
+        if (widthPx <= 0) return
+        val bucketed = (widthPx / RENDER_WIDTH_BUCKET_PX) * RENDER_WIDTH_BUCKET_PX
+        val clamped = bucketed.coerceIn(MIN_RENDER_WIDTH_PX, MAX_RENDER_WIDTH_PX)
+        if (clamped == renderWidthPx) return
+        renderWidthPx = clamped
+
+        val loaded = _uiState.value as? ReaderUiState.Loaded ?: return
+        val pageIndex = loaded.pageIndex
+        viewModelScope.launch {
+            val bitmap = pageBitmap(pageIndex, clamped) ?: return@launch
+            val latest = _uiState.value as? ReaderUiState.Loaded ?: return@launch
+            if (latest.pageIndex != pageIndex) return@launch
+            _uiState.value = latest.copy(pageBitmap = bitmap)
+        }
+    }
+
     suspend fun pageBitmap(pageIndex: Int, widthPx: Int): Bitmap? {
         val key = "$pageIndex@$widthPx"
         pageCacheLock.withLock { pageCache[key] }?.let { return it }
@@ -1139,7 +1183,7 @@ class ReaderViewModel(
     }
 
     private suspend fun renderAndPublish(pageIndex: Int, metadata: DocumentMetadata? = null) {
-        val bitmap = pageBitmap(pageIndex, TARGET_RENDER_WIDTH_PX)
+        val bitmap = pageBitmap(pageIndex, renderWidthPx)
         val currentMetadata = metadata ?: (_uiState.value as? ReaderUiState.Loaded)?.documentMetadata
         if (bitmap != null) {
             currentPageIndex = pageIndex

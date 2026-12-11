@@ -110,7 +110,6 @@ class PlatformPdfRendererEngine(
                 )
                 val safeWidthPx = (widthPx * clampScale).toInt().coerceAtLeast(1)
                 val safeHeightPx = (heightPx * clampScale).toInt().coerceAtLeast(1)
-
                 try {
                     val bitmap = Bitmap.createBitmap(safeWidthPx, safeHeightPx, Bitmap.Config.ARGB_8888)
                     bitmap.eraseColor(Color.WHITE)

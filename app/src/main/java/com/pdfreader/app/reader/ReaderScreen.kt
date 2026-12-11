@@ -1,10 +1,12 @@
 package com.pdfreader.app.reader
 
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
@@ -18,7 +20,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -48,14 +52,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -88,6 +97,7 @@ private const val CLOUD_SYNC_FEATURE_ENABLED = false
 private const val MIN_ZOOM_SCALE = 1f
 private const val MAX_ZOOM_SCALE = 5f
 private const val MARKER_RADIUS_DP = 6f
+private const val SWIPE_THRESHOLD_FRACTION = 0.15f
 
 /** Tap-hit tolerance (fraction of page width/height) for selecting an existing note marker. */
 private const val NOTE_HIT_RADIUS_FRACTION = 0.035f
@@ -168,6 +178,7 @@ fun ReaderScreen(
     // fullscreen first.
     androidx.activity.compose.BackHandler(enabled = fullScreen) { viewModel.toggleFullScreen() }
     val lastPlacementForDocument by viewModel.lastPlacementForDocument.collectAsState()
+    var showToolbarMenu by remember { mutableStateOf(false) }
     var showRecentMenu by remember { mutableStateOf(false) }
     var showAccountMenu by remember { mutableStateOf(false) }
     var showPageMenu by remember { mutableStateOf(false) }
@@ -187,6 +198,12 @@ fun ReaderScreen(
     var highlightMode by rememberSaveable { mutableStateOf(false) }
     var signatureMode by rememberSaveable { mutableStateOf(false) }
     var fitMode by rememberSaveable { mutableStateOf(PageFitMode.WIDTH) }
+    // Issue 10 fix: stay on Fit Width in landscape too, so the page renders at full app width
+    // (readable) rather than shrinking to a thumbnail to keep the whole page visible. A page
+    // taller than the landscape viewport then needs scrolling to reach its lower half — handled
+    // by ZoomablePdfPage aligning to the page's top on rotation (see isLandscape below) instead
+    // of centering it, so the top is what's visible first and the user pans down for the rest.
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     var pendingNoteTap by remember { mutableStateOf<Pair<Float, Float>?>(null) }
     var viewingNote by remember { mutableStateOf<NoteMarker?>(null) }
     var editingNote by remember { mutableStateOf<NoteMarker?>(null) }
@@ -195,6 +212,7 @@ fun ReaderScreen(
         topBar = {
             if (fullScreen) return@Scaffold
             TopAppBar(
+                modifier = Modifier.statusBarsPadding(),
                 title = {
                     val pageLabel = (state as? ReaderUiState.Loaded)?.let {
                         stringResource(R.string.reader_page_label, it.pageIndex + 1, it.pageCount)
@@ -202,17 +220,22 @@ fun ReaderScreen(
                     Text(pageLabel)
                 },
                 actions = {
-                    // The action set below can exceed ~13 buttons once a document has forms,
-                    // attachments or an outline — a plain Row clips the overflow off-screen on
-                    // a normal phone in portrait with no way to reach it (found via real-device
-                    // testing, 2026-11-04). Scrolling horizontally keeps every action reachable
-                    // without a separate overflow-menu redesign.
-                    Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    // Issue 11 fix: the action set below can exceed ~13 buttons once a document
+                    // has forms, attachments or an outline. A horizontally-scrolling Row ate the
+                    // toolbar's full width/height permanently, which left little room for the
+                    // page in landscape. Collapsing everything behind one "Menu" button frees
+                    // that space in both orientations; the dropdown lists every action vertically
+                    // (scrollable) so nothing is unreachable.
+                    ToolbarTextButton(
+                        label = stringResource(R.string.reader_more_actions),
+                        onClick = { showToolbarMenu = true },
+                    )
+                    DropdownMenu(expanded = showToolbarMenu, onDismissRequest = { showToolbarMenu = false }) {
                     val loaded = state as? ReaderUiState.Loaded
                     if (loaded != null) {
                         ToolbarTextButton(
                             label = stringResource(R.string.reader_properties_action),
-                            onClick = { showPropertiesDialog = true },
+                            onClick = { showToolbarMenu = false; showPropertiesDialog = true },
                         )
                         ToolbarTextButton(
                             label = if (layoutMode == PageLayoutMode.SINGLE) {
@@ -220,7 +243,10 @@ fun ReaderScreen(
                             } else {
                                 stringResource(R.string.reader_mode_single)
                             },
-                            onClick = viewModel::toggleLayoutMode,
+                            onClick = {
+                                showToolbarMenu = false
+                                viewModel.toggleLayoutMode()
+                            },
                         )
                         if (layoutMode == PageLayoutMode.SINGLE) {
                             ToolbarTextButton(
@@ -230,6 +256,7 @@ fun ReaderScreen(
                                     stringResource(R.string.reader_fit_width)
                                 },
                                 onClick = {
+                                    showToolbarMenu = false
                                     fitMode = if (fitMode == PageFitMode.WIDTH) PageFitMode.PAGE else PageFitMode.WIDTH
                                 },
                             )
@@ -237,7 +264,7 @@ fun ReaderScreen(
                         if (loaded.signatureVerifications.isNotEmpty()) {
                             ToolbarTextButton(
                                 label = stringResource(R.string.reader_signature_status_action),
-                                onClick = { showSignatureStatusDialog = true },
+                                onClick = { showToolbarMenu = false; showSignatureStatusDialog = true },
                             )
                         }
                         if (loaded.canAnnotate && layoutMode == PageLayoutMode.SINGLE) {
@@ -248,6 +275,7 @@ fun ReaderScreen(
                                     stringResource(R.string.reader_annotate_start)
                                 },
                                 onClick = {
+                                    showToolbarMenu = false
                                     annotateMode = !annotateMode
                                     if (annotateMode) {
                                         signatureMode = false
@@ -262,6 +290,7 @@ fun ReaderScreen(
                                     stringResource(R.string.reader_highlight_start)
                                 },
                                 onClick = {
+                                    showToolbarMenu = false
                                     highlightMode = !highlightMode
                                     if (highlightMode) {
                                         signatureMode = false
@@ -272,12 +301,13 @@ fun ReaderScreen(
                             if (loaded.canUndoAnnotation) {
                                 ToolbarTextButton(
                                     label = stringResource(R.string.reader_annotation_undo),
-                                    onClick = { viewModel.undoLastAnnotation() },
+                                    onClick = { showToolbarMenu = false; viewModel.undoLastAnnotation() },
                                 )
                             }
                             ToolbarTextButton(
                                 label = stringResource(R.string.reader_export_action),
                                 onClick = {
+                                    showToolbarMenu = false
                                     val baseName = loaded.documentMetadata?.displayName
                                         ?.removeSuffix(".pdf")
                                         ?: "document"
@@ -287,6 +317,7 @@ fun ReaderScreen(
                             ToolbarTextButton(
                                 label = stringResource(R.string.reader_print_action),
                                 onClick = {
+                                    showToolbarMenu = false
                                     val baseName = loaded.documentMetadata?.displayName ?: "document.pdf"
                                     viewModel.requestPrint(baseName)
                                 },
@@ -301,26 +332,32 @@ fun ReaderScreen(
                                     onDismiss = { showPageMenu = false },
                                     onRotate = {
                                         showPageMenu = false
+                                        showToolbarMenu = false
                                         viewModel.rotateCurrentPage()
                                     },
                                     onDelete = {
                                         showPageMenu = false
+                                        showToolbarMenu = false
                                         viewModel.deleteCurrentPage()
                                     },
                                     onMerge = {
                                         showPageMenu = false
+                                        showToolbarMenu = false
                                         onMergeDocumentClick()
                                     },
                                     onMove = {
                                         showPageMenu = false
+                                        showToolbarMenu = false
                                         showMovePageDialog = true
                                     },
                                     onInsert = {
                                         showPageMenu = false
+                                        showToolbarMenu = false
                                         onInsertDocumentClick()
                                     },
                                     onExtract = {
                                         showPageMenu = false
+                                        showToolbarMenu = false
                                         val baseName = loaded.documentMetadata?.displayName
                                             ?.removeSuffix(".pdf")
                                             ?: "document"
@@ -337,6 +374,7 @@ fun ReaderScreen(
                                     },
                                     onClick = {
                                         if (signatureMode) {
+                                            showToolbarMenu = false
                                             signatureMode = false
                                         } else {
                                             showSignMenu = true
@@ -349,18 +387,22 @@ fun ReaderScreen(
                                     onDismiss = { showSignMenu = false },
                                     onDrawNew = {
                                         showSignMenu = false
+                                        showToolbarMenu = false
                                         showDrawSignatureDialog = true
                                     },
                                     onTypeNew = {
                                         showSignMenu = false
+                                        showToolbarMenu = false
                                         showTypeSignatureDialog = true
                                     },
                                     onImportNew = {
                                         showSignMenu = false
+                                        showToolbarMenu = false
                                         onImportSignatureImageClick()
                                     },
                                     onSelect = { id ->
                                         showSignMenu = false
+                                        showToolbarMenu = false
                                         viewModel.selectSignature(id)
                                         signatureMode = true
                                         annotateMode = false
@@ -373,6 +415,7 @@ fun ReaderScreen(
                                 ToolbarTextButton(
                                     label = stringResource(R.string.reader_signature_place_last_position),
                                     onClick = {
+                                        showToolbarMenu = false
                                         viewModel.selectSignature(savedSignatures.last().id)
                                         viewModel.placeSignatureAtLastPosition()
                                     },
@@ -392,15 +435,18 @@ fun ReaderScreen(
                                     onDismiss = { showDigitalSignMenu = false },
                                     onCreateNewIdentity = {
                                         showDigitalSignMenu = false
+                                        showToolbarMenu = false
                                         showCreateIdentityDialog = true
                                     },
                                     onSignWithIdentity = { alias ->
                                         showDigitalSignMenu = false
+                                        showToolbarMenu = false
                                         onSignWithIdentityClick(alias, "$baseName-signed.pdf")
                                     },
                                     onDeleteIdentity = viewModel::deleteSigningIdentity,
                                     onImportPkcs12 = {
                                         showDigitalSignMenu = false
+                                        showToolbarMenu = false
                                         onImportPkcs12Click()
                                     },
                                 )
@@ -408,23 +454,23 @@ fun ReaderScreen(
                             if (loaded.formFields.isNotEmpty()) {
                                 ToolbarTextButton(
                                     label = stringResource(R.string.reader_forms_action),
-                                    onClick = { showFormFieldsDialog = true },
+                                    onClick = { showToolbarMenu = false; showFormFieldsDialog = true },
                                 )
                             }
                             if (loaded.attachments.isNotEmpty()) {
                                 ToolbarTextButton(
                                     label = stringResource(R.string.reader_attachments_action),
-                                    onClick = { showAttachmentsDialog = true },
+                                    onClick = { showToolbarMenu = false; showAttachmentsDialog = true },
                                 )
                             }
                             ToolbarTextButton(
                                 label = stringResource(R.string.reader_search_action),
-                                onClick = { showSearchDialog = true },
+                                onClick = { showToolbarMenu = false; showSearchDialog = true },
                             )
                             if (loaded.outline.isNotEmpty()) {
                                 ToolbarTextButton(
                                     label = stringResource(R.string.reader_outline_action),
-                                    onClick = { showOutlineDialog = true },
+                                    onClick = { showToolbarMenu = false; showOutlineDialog = true },
                                 )
                             }
                             ToolbarTextButton(
@@ -433,7 +479,7 @@ fun ReaderScreen(
                                 } else {
                                     stringResource(R.string.reader_fullscreen_enter)
                                 },
-                                onClick = { viewModel.toggleFullScreen() },
+                                onClick = { showToolbarMenu = false; viewModel.toggleFullScreen() },
                             )
                         }
                     }
@@ -450,10 +496,12 @@ fun ReaderScreen(
                                 onDismiss = { showAccountMenu = false },
                                 onSignInClick = {
                                     showAccountMenu = false
+                                    showToolbarMenu = false
                                     onSignInClick()
                                 },
                                 onSignOutClick = {
                                     showAccountMenu = false
+                                    showToolbarMenu = false
                                     onSignOutClick()
                                 },
                             )
@@ -470,17 +518,22 @@ fun ReaderScreen(
                             onDismiss = { showRecentMenu = false },
                             onDocumentSelected = { uri ->
                                 showRecentMenu = false
+                                showToolbarMenu = false
                                 viewModel.openRecentDocument(uri)
                             },
                             onClearHistory = {
                                 showRecentMenu = false
+                                showToolbarMenu = false
                                 viewModel.clearRecentDocuments()
                             },
                         )
                     }
                     ToolbarTextButton(
                         label = stringResource(R.string.reader_open_action),
-                        onClick = onOpenDocumentClick,
+                        onClick = {
+                            showToolbarMenu = false
+                            onOpenDocumentClick()
+                        },
                     )
                     }
                 },
@@ -499,6 +552,7 @@ fun ReaderScreen(
                         PageNavigationBar(
                             onPrevious = viewModel::previousPage,
                             onNext = viewModel::nextPage,
+                            compact = isLandscape,
                         )
                     }
                     // DEC-004: single banner ad at the bottom of the reader screen.
@@ -542,7 +596,7 @@ fun ReaderScreen(
 
                 is ReaderUiState.Loaded -> {
                     androidx.compose.foundation.layout.Column(modifier = Modifier.fillMaxSize()) {
-                        if (current.pageCount > 1) {
+                        if (current.pageCount > 1 && !isLandscape) {
                             ThumbnailStrip(
                                 pageCount = current.pageCount,
                                 currentPageIndex = current.pageIndex,
@@ -555,8 +609,12 @@ fun ReaderScreen(
                                 ZoomablePdfPage(
                                     state = current,
                                     fitMode = fitMode,
+                                    isLandscape = isLandscape,
                                     tapModeActive = annotateMode || signatureMode || highlightMode,
                                     showAnnotationMarkers = annotateMode,
+                                    onSwipeNext = viewModel::nextPage,
+                                    onSwipePrevious = viewModel::previousPage,
+                                    onViewportWidthChanged = viewModel::updateViewportWidthPx,
                                     onTap = { xFraction, yFraction ->
                                         if (annotateMode) {
                                             // Issue 7 fix: a tap near an existing marker opens
@@ -1444,14 +1502,31 @@ private fun AccountMenu(
 private fun ZoomablePdfPage(
     state: ReaderUiState.Loaded,
     fitMode: PageFitMode,
+    isLandscape: Boolean,
     tapModeActive: Boolean,
     showAnnotationMarkers: Boolean,
     onTap: (xFraction: Float, yFraction: Float) -> Unit,
+    onSwipeNext: () -> Unit = {},
+    onSwipePrevious: () -> Unit = {},
+    onViewportWidthChanged: (Int) -> Unit = {},
 ) {
     var scale by rememberSaveable(state.pageIndex, fitMode) { mutableStateOf(MIN_ZOOM_SCALE) }
     var offsetX by rememberSaveable(state.pageIndex, fitMode) { mutableStateOf(0f) }
     var offsetY by rememberSaveable(state.pageIndex, fitMode) { mutableStateOf(0f) }
+    // Confirmed via on-device measurement: the Box below renders its content centered
+    // (vertically) regardless of contentAlignment once the child overflows via
+    // requiredSize() + graphicsLayer — so "top align" has to be done by biasing offsetY's
+    // resting position to the centered range's top extreme (+overflow/2) rather than by
+    // relying on Alignment.TopCenter, which does not take effect here. This flag makes that
+    // bias a one-time snap per page/fit-mode instead of fighting the user's own pan on every
+    // minor layout fluctuation (e.g. the ad banner's height settling).
+    var hasSnappedToTopInLandscape by rememberSaveable(state.pageIndex, fitMode) { mutableStateOf(false) }
     var layoutSize by remember { mutableStateOf(IntSize.Zero) }
+    // Issue 8 fix: page-to-page swipe. At MIN_ZOOM_SCALE the pan below is clamped to 0 (the
+    // whole page already fits), so a horizontal drag otherwise does nothing visible — this
+    // tracks that same drag's raw horizontal distance so it can be turned into a page turn
+    // once the gesture ends, without fighting the pinch/pan detector for the touch.
+    var pendingSwipeX by remember(state.pageIndex) { mutableStateOf(0f) }
 
     // The displayed page rect within the container, honouring `fitMode`'s contentScale —
     // needed so annotation markers/signature stamps/taps (all normalized 0f..1f against the
@@ -1467,6 +1542,18 @@ private fun ZoomablePdfPage(
     }
     val displayWidth = bitmapWidth * displayScale
     val displayHeight = bitmapHeight * displayScale
+    // Issue 12 fix: Fit Width in landscape (Issue 10) often leaves the page taller than the
+    // now-short viewport. Centering it (the non-landscape default) would start the user in the
+    // middle of the page; top-aligning instead starts them at the top with the rest reachable
+    // by panning down. Only meaningful for Fit Width — Fit Page never overflows the viewport.
+    //
+    // Confirmed via on-device pixel measurement: the Box below always renders its content
+    // vertically centered once the child overflows via requiredSize() + graphicsLayer, no
+    // matter what contentAlignment is set to (Alignment.TopCenter has no visible effect here).
+    // So displayOffsetY/verticalOffsetRange always use the centered formula — top-alignment is
+    // achieved below by biasing offsetY's *resting* position to this range's top extreme
+    // (+overflow/2) rather than by trying to change where the Box places the child.
+    val topAlignInLandscape = isLandscape && fitMode == PageFitMode.WIDTH
     val displayOffsetX = (layoutSize.width - displayWidth) / 2f
     val displayOffsetY = (layoutSize.height - displayHeight) / 2f
 
@@ -1474,19 +1561,78 @@ private fun ZoomablePdfPage(
     // it's already fully visible (scale == MIN_ZOOM_SCALE) since nothing previously clamped
     // offsetX/offsetY. Pan is now bounded to how far the *scaled* content actually extends
     // past the viewport on each axis — zero bound (no movement) once the whole page fits.
+    fun verticalOffsetRange(scaleFactor: Float): ClosedFloatingPointRange<Float> {
+        val overflow = maxOf(0f, displayHeight * scaleFactor - layoutSize.height)
+        return -(overflow / 2f)..(overflow / 2f)
+    }
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
         val newScale = (scale * zoomChange).coerceIn(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE)
         scale = newScale
         val maxOffsetX = maxOf(0f, (displayWidth * newScale - layoutSize.width) / 2f)
-        val maxOffsetY = maxOf(0f, (displayHeight * newScale - layoutSize.height) / 2f)
+        val verticalRange = verticalOffsetRange(newScale)
         offsetX = (offsetX + panChange.x).coerceIn(-maxOffsetX, maxOffsetX)
-        offsetY = (offsetY + panChange.y).coerceIn(-maxOffsetY, maxOffsetY)
+        offsetY = (offsetY + panChange.y).coerceIn(verticalRange.start, verticalRange.endInclusive)
+        // Only treat the drag as a swipe-to-turn-page candidate while the page is unzoomed
+        // and the pan is actually clamped away (maxOffsetX == 0f) — once the user has zoomed
+        // in enough to really pan, the same drag should keep panning instead.
+        pendingSwipeX = if (maxOffsetX == 0f) pendingSwipeX + panChange.x else 0f
     }
 
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        val imageModifier = Modifier
+    // Issue 9 fix: offsetX/offsetY were only ever re-clamped inside the pan callback above,
+    // which never runs on its own when the container size changes (e.g. a screen rotation).
+    // A pan recorded against the old (e.g. portrait) layoutSize could then land outside the
+    // new layoutSize's bounds, rendering the page visibly shifted with part of its text
+    // pushed off-screen until the user happened to pan again. Re-clamping whenever the
+    // layout size (or scale) changes keeps the page fully in view right after rotation.
+    LaunchedEffect(state.pageIndex, layoutSize, scale, displayWidth, displayHeight, isLandscape) {
+        val maxOffsetX = maxOf(0f, (displayWidth * scale - layoutSize.width) / 2f)
+        val verticalRange = verticalOffsetRange(scale)
+        offsetX = offsetX.coerceIn(-maxOffsetX, maxOffsetX)
+        if (topAlignInLandscape && !hasSnappedToTopInLandscape && verticalRange.endInclusive > 0f) {
+            // One-time snap (per page/fit-mode) to this range's top extreme, instead of the
+            // true midpoint (0f) a plain clamp would leave it at — see the measurement note
+            // above displayOffsetY/verticalOffsetRange. Gated on hasSnappedToTopInLandscape so
+            // a later layout fluctuation (ad banner height settling, bitmap quality upgrade)
+            // re-clamps the user's own pan instead of yanking them back to the top again.
+            offsetY = verticalRange.endInclusive
+            hasSnappedToTopInLandscape = true
+        } else {
+            offsetY = offsetY.coerceIn(verticalRange.start, verticalRange.endInclusive)
+        }
+    }
+
+    Box(
+        modifier = Modifier
             .fillMaxSize()
-            .onSizeChanged { layoutSize = it }
+            .onSizeChanged {
+                layoutSize = it
+                onViewportWidthChanged(it.width)
+            }
+            .clipToBounds(),
+        contentAlignment = if (topAlignInLandscape) Alignment.TopCenter else Alignment.Center,
+    ) {
+        // Issue 12 fix (continued): Image used to be forced to fillMaxSize(), so at scale 1
+        // (no pinch-zoom) its own ContentScale/alignment cropped away everything beyond the
+        // viewport *before* the pan transform below ever ran — translationY then just slid
+        // that already-cropped, viewport-sized layer around, revealing blank space instead of
+        // more of the page. Sizing it to its true scaled dimensions instead (clipped by the
+        // Box above) makes the overflow actually exist to pan into.
+        val imageDensity = LocalDensity.current
+        // Root cause (confirmed via on-device PdfMeasure logging): Modifier.size() clamps its
+        // request down to whatever max constraints the parent Box hands it — in landscape that
+        // Box is shorter than displayHeight (the page overflows), so the Image was silently
+        // shrunk to the Box's own height and then ContentScale.FillBounds stretched the bitmap
+        // to fill that undersized box, visibly squishing every page vertically. requiredSize()
+        // ignores incoming constraints and forces the Image to really measure at
+        // displayWidth x displayHeight, so it can genuinely overflow the Box — clipToBounds()
+        // on the outer Box then clips the *drawn* pixels to the viewport, and the pan transform
+        // below can translate through the real overflow instead of an already-squished image.
+        val naturalSize = if (displayWidth > 0 && displayHeight > 0) {
+            Modifier.requiredSize(with(imageDensity) { displayWidth.toDp() }, with(imageDensity) { displayHeight.toDp() })
+        } else {
+            Modifier.fillMaxSize()
+        }
+        val imageModifier = naturalSize
             .let { base ->
                 if (tapModeActive) {
                     // Keyed on everything the tap-mapping math below reads (not just
@@ -1511,6 +1657,22 @@ private fun ZoomablePdfPage(
                             translationY = offsetY,
                         )
                         .transformable(state = transformState)
+                        // Watches (without consuming) for the gesture to end, then turns an
+                        // accumulated horizontal swipe into a page change. Runs in the Final
+                        // pass so it never competes with transformable's own consumption.
+                        .pointerInput(state.pageIndex, layoutSize) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
+                                do {
+                                    val event = awaitPointerEvent(pass = PointerEventPass.Final)
+                                } while (event.changes.any { it.pressed })
+                                val threshold = layoutSize.width * SWIPE_THRESHOLD_FRACTION
+                                if (threshold > 0f && kotlin.math.abs(pendingSwipeX) > threshold) {
+                                    if (pendingSwipeX < 0f) onSwipeNext() else onSwipePrevious()
+                                }
+                                pendingSwipeX = 0f
+                            }
+                        }
                 }
             }
             .rotate(state.pageRotationDegrees.toFloat())
@@ -1518,7 +1680,12 @@ private fun ZoomablePdfPage(
         Image(
             bitmap = remember(state.pageBitmap) { state.pageBitmap.asImageBitmap() },
             contentDescription = stringResource(R.string.reader_page_label, state.pageIndex + 1, state.pageCount),
-            contentScale = if (fitMode == PageFitMode.PAGE) ContentScale.Fit else ContentScale.FillWidth,
+            // Fit (not FillBounds): naturalSize above already measures the Image at exactly
+            // displayWidth x displayHeight, which is derived from the bitmap's own aspect
+            // ratio — so this never has to stretch anything. Using Fit instead of FillBounds
+            // is a defensive guarantee against stretching from float->dp rounding rather than
+            // a behavior change.
+            contentScale = ContentScale.Fit,
             modifier = imageModifier,
         )
 
@@ -2068,11 +2235,15 @@ private fun renderTextToBitmap(text: String): Bitmap {
 }
 
 @Composable
-private fun PageNavigationBar(onPrevious: () -> Unit, onNext: () -> Unit) {
+private fun PageNavigationBar(onPrevious: () -> Unit, onNext: () -> Unit, compact: Boolean = false) {
+    // Landscape has far less spare screen height than portrait (see the PdfMeasure
+    // investigation — chrome around the page was eating well over half of a 1080px-tall
+    // landscape viewport), so this trims its own padding there to give the page a little
+    // more room without removing or resizing the buttons themselves.
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(8.dp),
+            .padding(if (compact) 2.dp else 8.dp),
         horizontalArrangement = Arrangement.Center,
     ) {
         ToolbarTextButton(
