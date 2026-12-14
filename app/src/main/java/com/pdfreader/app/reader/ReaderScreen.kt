@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -1632,21 +1633,33 @@ private fun ZoomablePdfPage(
         } else {
             Modifier.fillMaxSize()
         }
+        // Root cause of the "tapping a marker creates a duplicate instead of opening it" bug
+        // (confirmed on-device by logging the tap's computed fraction against the stored
+        // marker's fraction): detectTapGestures below is attached to the Image's own
+        // modifier chain, so the `offset` it reports is already local to the Image — i.e.
+        // already relative to the page content, with the Box's centering/letterboxing
+        // offset baked out by the pointer-dispatch itself. Subtracting displayOffsetX/Y
+        // again (as if `offset` were still in the Box's coordinate space) double-counts
+        // that offset, shifting every tap's computed fraction by -displayOffsetY/displayHeight
+        // vertically (displayOffsetX is near-zero for a width-filling page, which is why
+        // only the vertical placement of new markers/hits looked wrong). The marker Canvas
+        // below, by contrast, correctly adds displayOffsetY back on when drawing, since
+        // *its* `matchParentSize()` coordinate space is the Box's, not the Image's — so
+        // taps and drawn positions were never using the same frame to begin with.
+        // rememberUpdatedState also keeps this reading the current onTap/annotationMarkers
+        // without having to restart (and drop) the gesture-detection coroutine.
+        val currentTapHandler by rememberUpdatedState { offset: Offset ->
+            if (displayWidth > 0 && displayHeight > 0) {
+                val xFraction = (offset.x / displayWidth).coerceIn(0f, 1f)
+                val yFraction = (offset.y / displayHeight).coerceIn(0f, 1f)
+                onTap(xFraction, yFraction)
+            }
+        }
         val imageModifier = naturalSize
             .let { base ->
                 if (tapModeActive) {
-                    // Keyed on everything the tap-mapping math below reads (not just
-                    // pageIndex) so this gesture detector restarts — rather than closing
-                    // over stale display geometry — whenever fit mode or the container size
-                    // changes.
                     base.pointerInput(state.pageIndex, fitMode, layoutSize) {
-                        detectTapGestures { offset ->
-                            if (displayWidth > 0 && displayHeight > 0) {
-                                val xFraction = ((offset.x - displayOffsetX) / displayWidth).coerceIn(0f, 1f)
-                                val yFraction = ((offset.y - displayOffsetY) / displayHeight).coerceIn(0f, 1f)
-                                onTap(xFraction, yFraction)
-                            }
-                        }
+                        detectTapGestures { offset -> currentTapHandler(offset) }
                     }
                 } else {
                     base
