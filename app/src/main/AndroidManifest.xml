@@ -17,10 +17,13 @@
         android:usesCleartextTraffic="false">
 
         <!-- DEC-004: real production AdMob App ID (wired in commit 3840188), matching the
-             real Banner Ad Unit ID in AdIds.kt — both under publisher 2042589318187226. -->
+             real Banner Ad Unit ID in AdIds.kt — both under publisher 2042589318187226.
+             Switched 2026-12-16 to the AdMob app entry linked to the Google Play listing
+             (the original entry could not be linked because AdMob does not support merging
+             duplicate app entries). -->
         <meta-data
             android:name="com.google.android.gms.ads.APPLICATION_ID"
-            android:value="ca-app-pub-2042589318187226~3472167025" />
+            android:value="ca-app-pub-2042589318187226~4246225430" />
 
         <activity
             android:name=".MainActivity"
